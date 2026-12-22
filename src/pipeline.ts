@@ -18,6 +18,12 @@ import type { LemmatizerLike, BigramProvider } from "./types.js";
 const LEMMATIZABLE_KINDS = new Set(["word"]);
 
 /**
+ * tokenize-is reads all-caps acronyms (BBC, WOW, FH) as chemical formulas.
+ * Those without digits are indexed as words; H2O and CO2 are kept verbatim.
+ */
+const MOLECULE_KIND = "molecule";
+
+/**
  * Token kinds that represent named entities (skip lemmatization).
  */
 const ENTITY_KINDS = new Set(["person", "company", "entity"]);
@@ -167,6 +173,19 @@ export interface ProcessOptions {
    * Default: false
    */
   includeOffsets?: boolean;
+  /**
+   * When a form is both a common word and a name ("einar" / "Einar"):
+   * - "capitalized": read it as the name only when it is capitalized
+   *   (default for documents)
+   * - "always": include the name whatever the case, since people type
+   *   queries in lowercase (default for buildSearchQuery)
+   */
+  names?: "always" | "capitalized";
+  /**
+   * Also index readings that do not occur in modern text ("á" as a form of
+   * ær, "hún" as a form of húnn). Default: false
+   */
+  rareReadings?: boolean;
 }
 
 /**
@@ -189,6 +208,8 @@ export function processText(
     alwaysTryCompounds = true,
     stripUnknownSuffixes = true,
     includeOffsets = false,
+    names = "capitalized",
+    rareReadings = false,
   } = options;
 
   // Step 1: Tokenize
@@ -196,15 +217,14 @@ export function processText(
 
   // Step 2: Process each token
   const results: ProcessedToken[] = [];
-  const wordTokens: { index: number; token: Token }[] = [];
+  const wordTokens: { index: number; token: Token; sentenceStart: boolean }[] = [];
+  let sentenceStart = true;
   const lemmaCache = new Map<string, string[]>();
+  /** Suffix-stripped forms offered for unknown words; never dictionary lemmas. */
+  const strippedGuesses = new Set<string>();
 
   const isUnknownLemma = (raw: string, lemmas: string[]): boolean =>
     lemmas.length === 1 && lemmas[0] === raw.toLowerCase();
-
-  /** A suffix-stripped foreign-name guess: not a dictionary form or lemma. */
-  const isStrippedGuess = (lemma: string): boolean =>
-    !lemmatizer.isKnown?.(lemma) && isUnknownLemma(lemma, lemmatizer.lemmatize(lemma));
 
   /**
    * Try stripping Icelandic suffixes from unknown words.
@@ -238,6 +258,7 @@ export function processText(
           bestStripped = stripped;
           // Add the stripped form as a candidate (for foreign names)
           candidates.push(stripped.toLowerCase());
+          strippedGuesses.add(stripped.toLowerCase());
         }
       }
 
@@ -279,7 +300,8 @@ export function processText(
   };
 
   const getLemmas = (raw: string): string[] => {
-    const key = raw.toLowerCase();
+    // Case matters for names, so "Einar" and "einar" are cached apart.
+    const key = raw;
     const cached = lemmaCache.get(key);
     if (cached) return cached;
 
@@ -294,13 +316,21 @@ export function processText(
       return combined;
     }
 
-    const lemmas = lemmatizer.lemmatize(raw);
+    // Abbreviations keep their period in tokenize-is ("nr.", "hf."); people
+    // search both with and without it.
+    if (raw.length > 2 && raw.endsWith(".") && !lemmatizer.isKnown?.(raw)) {
+      const bare = [key.slice(0, -1).toLowerCase()];
+      lemmaCache.set(key, bare);
+      return bare;
+    }
+
+    const lemmas = lemmatizer.lemmatize(raw, { names, rareReadings });
 
     // Unknown hyphenated tokens: decompose into parts and lemmatize each.
     // Repeated parts (e.g. "börnin-börnin") behave like their space-separated
     // equivalent ("börnin börnin" → barn); distinct parts (e.g. "COVID-sýking")
     // are kept alongside the raw token for recall.
-    if (isUnknownLemma(raw, lemmas) && raw.includes("-")) {
+    if (raw.includes("-") && !lemmatizer.isKnown?.(raw)) {
       const parts = raw.split("-").filter((p) => p.length > 0);
       const partLemmas: string[] = [];
       for (const part of parts) {
@@ -326,6 +356,7 @@ export function processText(
       stripUnknownSuffixes &&
       isUnknownLemma(raw, lemmas) &&
       !lemmatizer.isKnown?.(raw) &&
+      !lemmatizer.isCompound?.(raw) &&
       raw.length >= MIN_UNKNOWN_WORD_LENGTH
     ) {
       const fallbackLemmas = trySuffixFallback(raw);
@@ -346,6 +377,7 @@ export function processText(
 
     // Skip unwanted tokens
     if (SKIP_KINDS.has(token.kind)) {
+      if (token.kind === "s_begin") sentenceStart = true;
       continue;
     }
 
@@ -362,8 +394,18 @@ export function processText(
     }
 
     // Handle word tokens
-    if (LEMMATIZABLE_KINDS.has(token.kind)) {
-      const tokenText = token.text ?? "";
+    const tokenText = token.text ?? "";
+    if (token.kind === MOLECULE_KIND && /\d/.test(tokenText)) {
+      results.push({
+        original: tokenText,
+        kind: token.kind,
+        lemmas: [tokenText.toLowerCase()],
+        isEntity: false,
+        span: token.span,
+      });
+      continue;
+    }
+    if (LEMMATIZABLE_KINDS.has(token.kind) || token.kind === MOLECULE_KIND) {
       // Non-letter "word" tokens (e.g. "%" in "10.5%") are not words.
       if (!HAS_ICELANDIC_LETTER.test(tokenText)) {
         continue;
@@ -372,7 +414,7 @@ export function processText(
 
       const processed: ProcessedToken = {
         original: tokenText,
-        kind: token.kind,
+        kind: "word",
         lemmas,
         isEntity: false,
         span: token.span,
@@ -419,14 +461,15 @@ export function processText(
           const base = isUnknownWord || !stripUnknownSuffixes
             ? lemmas
             : lemmas.filter(
-                (l) => l === tokenText.toLowerCase() || !isStrippedGuess(l)
+                (l) => l === tokenText.toLowerCase() || !strippedGuesses.has(l)
               );
           processed.lemmas = [...new Set([...base, ...partLemmas])];
         }
       }
 
       results.push(processed);
-      wordTokens.push({ index: results.length - 1, token });
+      wordTokens.push({ index: results.length - 1, token, sentenceStart });
+      sentenceStart = false;
       continue;
     }
 
@@ -467,7 +510,7 @@ export function processText(
     const disambiguator = new Disambiguator(lemmatizer, bigrams);
 
     for (let i = 0; i < wordTokens.length; i++) {
-      const { index, token } = wordTokens[i];
+      const { index, token, sentenceStart } = wordTokens[i];
       const prevToken = i > 0 ? wordTokens[i - 1].token : null;
       const nextToken = i < wordTokens.length - 1 ? wordTokens[i + 1].token : null;
 
@@ -478,6 +521,7 @@ export function processText(
         {
           prevLemmas: prevToken?.text ? getLemmas(prevToken.text) : undefined,
           nextLemmas: nextToken?.text ? getLemmas(nextToken.text) : undefined,
+          sentenceStart,
         }
       );
 
@@ -496,6 +540,23 @@ export function processText(
   }
 
   return results;
+}
+
+/**
+ * A noun or verb whose lemma is spelled like a function word: "sumarið" is
+ * the noun sumar (summer), not the pronoun sumar; "nam" is the verb nema, not
+ * the conjunction. Only forms that are not stopwords themselves qualify.
+ */
+export function isContentHomograph(
+  lemma: string,
+  surface: string,
+  lemmatizer: LemmatizerLike
+): boolean {
+  if (!STOPWORDS_IS.has(lemma) || isStopword(surface)) return false;
+  const readings = lemmatizer.lemmatizeWithPOS?.(surface) ?? [];
+  return readings.some(
+    (r) => r.lemma === lemma && !r.isRare && (r.pos === "no" || r.pos === "so")
+  );
 }
 
 /**
@@ -522,14 +583,12 @@ export function extractIndexableLemmas(
 
   /**
    * Check if a lemma should be filtered as a stopword.
-   * Uses contextual rules when enabled and POS is available.
+   * @param surface - The word as written, absent for compound parts
    */
-  const shouldFilter = (lemma: string, pos?: string): boolean => {
+  const shouldFilter = (lemma: string, surface?: string): boolean => {
     if (!removeStopwords) return false;
-    if (useContextualStopwords) {
-      return isContextualStopword(lemma, pos);
-    }
-    return STOPWORDS_IS.has(lemma);
+    if (surface && isContentHomograph(lemma, surface, lemmatizer)) return false;
+    return useContextualStopwords ? isContextualStopword(lemma) : STOPWORDS_IS.has(lemma);
   };
 
   for (const token of processed) {
@@ -549,16 +608,14 @@ export function extractIndexableLemmas(
     if (indexAllCandidates) {
       // Index ALL candidate lemmas for better search recall
       for (const lemma of token.lemmas) {
-        if (!shouldFilter(lemma)) {
+        if (!shouldFilter(lemma, token.original)) {
           lemmas.add(lemma);
         }
       }
     } else {
       // Use disambiguated lemma if available (better precision)
       if (token.disambiguated) {
-        // Note: We don't have POS info easily available in disambiguated result
-        // This would need enhancement to pass through POS from disambiguation
-        if (!shouldFilter(token.disambiguated)) {
+        if (!shouldFilter(token.disambiguated, token.original)) {
           lemmas.add(token.disambiguated);
         }
       }
@@ -635,19 +692,17 @@ export function buildSearchQuery(
     lowercaseOriginal = true,
   } = options;
 
-  const processed = processText(text, lemmatizer, options);
+  const processed = processText(text, lemmatizer, { names: "always", ...options });
   const groups: string[][] = [];
 
   /**
    * Check if a lemma should be filtered as a stopword.
-   * Uses contextual rules when enabled and POS is available.
+   * @param surface - The word as written, absent for compound parts
    */
-  const shouldFilter = (lemma: string, pos?: string): boolean => {
+  const shouldFilter = (lemma: string, surface?: string): boolean => {
     if (!removeStopwords) return false;
-    if (useContextualStopwords) {
-      return isContextualStopword(lemma, pos);
-    }
-    return STOPWORDS_IS.has(lemma);
+    if (surface && isContentHomograph(lemma, surface, lemmatizer)) return false;
+    return useContextualStopwords ? isContextualStopword(lemma) : STOPWORDS_IS.has(lemma);
   };
 
   for (const token of processed) {
@@ -676,7 +731,7 @@ export function buildSearchQuery(
     }
 
     const unique = [
-      ...new Set(candidates.filter((lemma) => lemma && !shouldFilter(lemma))),
+      ...new Set(candidates.filter((lemma) => lemma && !shouldFilter(lemma, token.original))),
     ];
 
     if (unique.length > 0) {
@@ -909,7 +964,7 @@ export function highlight(
   const { mergeAdjacent = true, ...processOptions } = options;
 
   // Extract query lemmas
-  const queryLemmas = extractIndexableLemmas(query, lemmatizer, processOptions);
+  const queryLemmas = extractIndexableLemmas(query, lemmatizer, { names: "always", ...processOptions });
   if (queryLemmas.size === 0) {
     return { segments: [{ text: document, highlight: false }], matchCount: 0 };
   }
@@ -1062,7 +1117,7 @@ export function extractSnippets(
   } = options;
 
   // Extract query lemmas
-  const queryLemmas = extractIndexableLemmas(query, lemmatizer, processOptions);
+  const queryLemmas = extractIndexableLemmas(query, lemmatizer, { names: "always", ...processOptions });
   if (queryLemmas.size === 0) {
     return { snippets: [], totalMatches: 0 };
   }

@@ -2,31 +2,31 @@
 
 exports[`Processing Pipeline > Benchmark Metrics > CONVERSATIONAL paragraph > CONVERSATIONAL metrics snapshot 1`] = `
 {
-  "ambiguityRate": 0.45,
-  "compoundsFound": 1,
+  "ambiguityRate": 0.38,
+  "compoundsFound": 0,
   "coverage": 0.62,
   "entitiesSkipped": 0,
-  "uniqueLemmas": 38,
+  "uniqueLemmas": 33,
 }
 `;
 
 exports[`Processing Pipeline > Benchmark Metrics > LEGAL paragraph > LEGAL metrics snapshot 1`] = `
 {
-  "ambiguityRate": 0.59,
-  "compoundsFound": 7,
+  "ambiguityRate": 0.5,
+  "compoundsFound": 5,
   "coverage": 0.68,
   "entitiesSkipped": 0,
-  "uniqueLemmas": 46,
+  "uniqueLemmas": 39,
 }
 `;
 
 exports[`Processing Pipeline > Benchmark Metrics > LITERARY paragraph > LITERARY metrics snapshot 1`] = `
 {
-  "ambiguityRate": 0.33,
+  "ambiguityRate": 0.29,
   "compoundsFound": 1,
-  "coverage": 0.76,
+  "coverage": 0.71,
   "entitiesSkipped": 0,
-  "uniqueLemmas": 28,
+  "uniqueLemmas": 26,
 }
 `;
 
@@ -36,16 +36,16 @@ exports[`Processing Pipeline > Benchmark Metrics > NEWS paragraph > NEWS metrics
   "compoundsFound": 8,
   "coverage": 0.75,
   "entitiesSkipped": 0,
-  "uniqueLemmas": 49,
+  "uniqueLemmas": 48,
 }
 `;
 
 exports[`Processing Pipeline > Benchmark Metrics > TECHNICAL paragraph > TECHNICAL metrics snapshot 1`] = `
 {
-  "ambiguityRate": 0.61,
-  "compoundsFound": 5,
+  "ambiguityRate": 0.44,
+  "compoundsFound": 4,
   "coverage": 0.72,
   "entitiesSkipped": 0,
-  "uniqueLemmas": 35,
+  "uniqueLemmas": 30,
 }
 `;

@@ -78,6 +78,27 @@ interface DisambiguationContext {
 export interface DisambiguationContextHint {
   prevLemmas?: string[];
   nextLemmas?: string[];
+  /** The word opens a sentence, so its capital says nothing about names. */
+  sentenceStart?: boolean;
+}
+
+/**
+ * Narrow readings by what the token itself shows: readings that do not occur
+ * in modern text go, a lowercase word is not a name, and a capital inside a
+ * sentence marks one ("við Einar" is not einn).
+ */
+function plausibleReadings(
+  readings: LemmaWithPOS[],
+  word: string,
+  sentenceStart: boolean
+): LemmaWithPOS[] {
+  const narrow = (pool: LemmaWithPOS[], keep: (r: LemmaWithPOS) => boolean) => {
+    const kept = pool.filter(keep);
+    return kept.length > 0 ? kept : pool;
+  };
+  const pool = narrow(readings, (r) => !r.isRare);
+  if (word === word.toLowerCase()) return narrow(pool, (r) => !r.isName);
+  return sentenceStart ? pool : narrow(pool, (r) => r.isName === true);
 }
 
 /**
@@ -200,7 +221,9 @@ const grammarRulesPhase: DisambiguationPhase = {
     // Get morphological info for candidates if available
     const currentWord = context.allTokens[context.index];
     if (currentWord) {
-      const morphCandidates = disambiguator.getMorph(currentWord);
+      const morphCandidates = disambiguator
+        .getMorph(currentWord)
+        ?.filter((m) => candidates.some((c) => c.lemma === m.lemma && c.pos === m.pos));
       if (morphCandidates) {
         // Replace with morph-enriched candidates
         candidatesWithMorph.length = 0;
@@ -366,11 +389,13 @@ export class Disambiguator {
     hint: DisambiguationContextHint = {}
   ): DisambiguatedToken {
     // Get candidates with POS if available
-    let candidatesWithPOS: LemmaWithPOS[];
-    if (this.lemmatizer.lemmatizeWithPOS) {
-      candidatesWithPOS = this.lemmatizer.lemmatizeWithPOS(word);
-    } else {
-      // Fall back to plain lemmatization
+    let candidatesWithPOS = plausibleReadings(
+      this.lemmatizer.lemmatizeWithPOS?.(word) ?? [],
+      word,
+      hint.sentenceStart ?? prevWord === null
+    );
+    if (candidatesWithPOS.length === 0) {
+      // No POS data, or a word the dictionary only resolves by its ending
       const lemmas = this.lemmatizer.lemmatize(word);
       candidatesWithPOS = lemmas.map((l) => ({ lemma: l, pos: "no" as WordClass }));
     }

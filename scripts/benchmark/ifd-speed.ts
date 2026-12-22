@@ -35,9 +35,7 @@ const candidatePath = isAbsolute(args.candidate)
   : join(projectRoot, args.candidate);
 
 const buffer = readFileSync(candidatePath);
-const lemmatizer = BinaryLemmatizer.loadFromBuffer(
-  buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength)
-);
+const lemmatizer = BinaryLemmatizer.loadFromBuffer(buffer);
 
 const lines = readFileSync(goldPath, "utf-8")
   .split(/\r?\n/)

@@ -56,9 +56,7 @@ forceGC();
 const beforeLoad = getMemory();
 
 const buffer = readFileSync(candidatePath);
-const lemmatizer = BinaryLemmatizer.loadFromBuffer(
-  buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength)
-);
+const lemmatizer = BinaryLemmatizer.loadFromBuffer(buffer);
 
 forceGC();
 const afterLoad = getMemory();

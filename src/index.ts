@@ -55,6 +55,7 @@ export type {
   GrammaticalCase,
   GrammaticalGender,
   GrammaticalNumber,
+  LemmatizeOptions,
 } from "./types.js";
 export {
   WORD_CLASS_NAMES,
@@ -86,6 +87,7 @@ export {
 } from "./phrases.js";
 export {
   processText,
+  isContentHomograph,
   extractIndexableLemmas,
   buildSearchQuery,
   runBenchmark,

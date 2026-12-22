@@ -19,6 +19,7 @@ import type {
   LemmaWithPOS,
   LemmaWithMorph,
   LemmatizerLike,
+  LemmatizeOptions,
   BigramProvider,
   GrammaticalCase,
   GrammaticalGender,
@@ -79,6 +80,32 @@ const UNKNOWN_FORM_SUFFIXES = [
   "t",
 ];
 
+/** Shortest unknown word resolved as a compound of an unlisted head + known tail. */
+const MIN_COMPOUND_LENGTH = 6;
+const MIN_COMPOUND_HEAD = 2;
+const MIN_COMPOUND_TAIL = 3;
+/** An unrecognised head (bófa-, facebook-) needs at least this much known tail. */
+const MIN_TAIL_FOR_UNKNOWN_HEAD = 5;
+/** Every constituent has a vowel; "br" + "andir" is not a compound. */
+const VOWEL = /[aeiouyáéíóúýæö]/;
+/** Tail homographs this many times rarer than the best reading are dropped. */
+const TAIL_RANK_RATIO = 10;
+/**
+ * Inflectional endings that are also dictionary words (arnir → örn). As the
+ * tail of an unknown word they are the ending, not a constituent.
+ */
+export const ENDINGS_NOT_TAILS = new Set([
+  "ana", "ann", "anna", "anni", "ans", "arinn", "arnar", "arni", "arnir", "arins",
+  "aði", "aðir", "aðar", "aður", "aðri", "asta", "asti", "astur", "andi", "andinn",
+  "inn", "inna", "innar", "inni", "ins", "inu", "inum", "irnar", "irnir", "ist",
+  "nar", "nir", "num", "unnar", "unni", "unum", "urinn", "urnar", "ust", "uðu",
+  "uðum", "uðust", "aðist", "ari", "arar", "ara", "una", "unar", "ing", "inga",
+]);
+/** Any form of the adjective suffix -legur; heads no noun (not lega, legur). */
+const LEGUR_TAIL = /leg(?!g)\p{L}*$/u;
+/** A frequent -legur adjective, used to check that a -leg… tail is a form of it. */
+const LEGUR_MODEL = "nauðsyn";
+
 /** Unknown forms shorter than this are never stem-stripped. */
 const MIN_FALLBACK_WORD_LENGTH = 3;
 /** Stripped stems shorter than this are rejected. */
@@ -128,12 +155,12 @@ export interface BinaryLemmatizerOptions {
   fetch?: typeof fetch;
 }
 
-export interface BinaryLemmatizeOptions {
+export interface BinaryLemmatizeOptions extends LemmatizeOptions {
   wordClass?: WordClass;
 }
 
 export class BinaryLemmatizer implements LemmatizerLike, BigramProvider {
-  private buffer: ArrayBuffer;
+  private byteLength: number;
   private stringPool: Uint8Array;
   private lemmaOffsets: Uint32Array;
   private lemmaLengths: Uint8Array;
@@ -154,10 +181,12 @@ export class BinaryLemmatizer implements LemmatizerLike, BigramProvider {
   private version: number;
 
   private decoder = new TextDecoder("utf-8");
+  private encoder = new TextEncoder();
+  /** Scratch space for the UTF-8 bytes of the word being looked up. */
+  private scratch = new Uint8Array(256);
 
-  private constructor(buffer: ArrayBuffer) {
-    this.buffer = buffer;
-    const view = new DataView(buffer);
+  private constructor(buffer: ArrayBuffer, byteOffset = 0) {
+    const view = new DataView(buffer, byteOffset);
 
     // Read header
     const magic = view.getUint32(0, true);
@@ -168,7 +197,7 @@ export class BinaryLemmatizer implements LemmatizerLike, BigramProvider {
     }
 
     this.version = view.getUint32(4, true);
-    if (this.version !== 1 && this.version !== 2) {
+    if (this.version < 1 || this.version > 4) {
       throw new Error(`Unsupported version: ${this.version}`);
     }
 
@@ -180,7 +209,7 @@ export class BinaryLemmatizer implements LemmatizerLike, BigramProvider {
     // reserved at 28
 
     // Calculate section offsets
-    let offset = 32;
+    let offset = byteOffset + 32;
 
     // String pool
     this.stringPool = new Uint8Array(buffer, offset, stringPoolSize);
@@ -236,6 +265,7 @@ export class BinaryLemmatizer implements LemmatizerLike, BigramProvider {
 
     // Bigram frequencies
     this.bigramFreqs = new Uint32Array(buffer, offset, this.bigramCount);
+    this.byteLength = offset + this.bigramCount * 4 - byteOffset;
   }
 
   /**
@@ -257,10 +287,18 @@ export class BinaryLemmatizer implements LemmatizerLike, BigramProvider {
   }
 
   /**
-   * Load from ArrayBuffer (for Node.js or pre-loaded data).
+   * Load from bytes already in memory. Pass the `readFileSync` result as is:
+   * the model reads from it in place, so memory stays at the file size.
+   * (`buffer.buffer.slice(...)` copies and doubles it.)
    */
-  static loadFromBuffer(buffer: ArrayBuffer): BinaryLemmatizer {
-    return new BinaryLemmatizer(buffer);
+  static loadFromBuffer(data: ArrayBufferLike | Uint8Array): BinaryLemmatizer {
+    if (!(data instanceof Uint8Array)) {
+      return new BinaryLemmatizer(data as ArrayBuffer);
+    }
+    // The typed-array views need 4-byte alignment. readFileSync gives large
+    // files their own aligned buffer, so this only copies for pooled buffers.
+    const view = data.byteOffset % 4 === 0 ? data : new Uint8Array(data);
+    return new BinaryLemmatizer(view.buffer as ArrayBuffer, view.byteOffset);
   }
 
   /**
@@ -285,21 +323,33 @@ export class BinaryLemmatizer implements LemmatizerLike, BigramProvider {
   }
 
   /**
-   * Binary search for word in sorted word array.
+   * Binary search for word in sorted word array. Compares UTF-8 bytes in
+   * place (the array is sorted by code point, which is UTF-8 byte order), so
+   * a lookup allocates no strings.
    * Returns index or -1 if not found.
    */
   private findWord(word: string): number {
+    // Word lengths are stored in a u8, so nothing longer can be in the model.
+    const { read, written } = this.encoder.encodeInto(word, this.scratch);
+    if (read < word.length) return -1;
+
+    const { scratch, stringPool, wordOffsets, wordLengths } = this;
     let left = 0;
     let right = this.wordCount - 1;
 
     while (left <= right) {
       const mid = (left + right) >>> 1;
-      const midWord = this.getWord(mid);
+      const offset = wordOffsets[mid];
+      const length = wordLengths[mid];
+      const shared = length < written ? length : written;
 
-      if (midWord === word) {
-        return mid;
-      }
-      if (midWord < word) {
+      let i = 0;
+      while (i < shared && stringPool[offset + i] === scratch[i]) i++;
+      const order =
+        i < shared ? stringPool[offset + i] - scratch[i] : length - written;
+
+      if (order === 0) return mid;
+      if (order < 0) {
         left = mid + 1;
       } else {
         right = mid - 1;
@@ -327,9 +377,13 @@ export class BinaryLemmatizer implements LemmatizerLike, BigramProvider {
     const idx = this.findWord(normalized);
 
     if (idx === -1) {
-      // Unknown inflected form: try stripping common inflectional endings
-      // to recover the stem's lemmas (skógs → skógur, kýrnanna → kýr,
-      // óxum → vaxa). Never returns the stripped string itself as a lemma.
+      // Unknown form. A compound inflects like its last constituent, so the
+      // known tail gives the headword (froskmennirnir → froskmaður).
+      const compound = this.resolveCompound(normalized);
+      if (compound) return compound;
+      // Otherwise strip common inflectional endings to recover the stem's
+      // lemmas (skógs → skógur, kýrnanna → kýr, óxum → vaxa). Never returns
+      // the stripped string itself as a lemma.
       return this.stemFallback(normalized);
     }
 
@@ -337,14 +391,22 @@ export class BinaryLemmatizer implements LemmatizerLike, BigramProvider {
     const end = this.entryOffsets[idx + 1];
 
     const { wordClass } = options;
+    // Names that share a form with a common word (Einar / einar) are only
+    // plausible readings of a lowercase token when the caller says so.
+    const skipNames = options.names === "capitalized" && word === normalized;
+    const skipRare = options.rareReadings === false;
     const seen = new Set<string>();
     const result: string[] = [];
 
     for (let i = start; i < end; i++) {
-      const { lemmaIdx, posCode } = this.unpackEntry(this.entries[i]);
+      const { lemmaIdx, posCode, isName, isRare } = this.unpackEntry(this.entries[i]);
       const pos = CODE_TO_POS[posCode];
 
-      if (wordClass && pos !== wordClass) {
+      if (
+        (wordClass && pos !== wordClass) ||
+        (isName && skipNames) ||
+        (isRare && skipRare)
+      ) {
         continue;
       }
 
@@ -356,10 +418,107 @@ export class BinaryLemmatizer implements LemmatizerLike, BigramProvider {
     }
 
     if (result.length === 0) {
-      return [normalized];
+      // Only names or rare readings: better those than nothing.
+      return skipRare || skipNames
+        ? this.lemmatize(word, { wordClass })
+        : [normalized];
     }
 
     return result;
+  }
+
+  /**
+   * Resolve an unlisted compound through its longest known tail: a compound
+   * takes the inflection of its last constituent, so the lemma is the head as
+   * written plus the tail's lemma. Returns null when no split is plausible.
+   */
+  resolveCompound(word: string): string[] | null {
+    const readings = this.compoundReadings(word);
+    return readings && [...new Set(readings.map((r) => r.lemma))];
+  }
+
+  /** Readings of an unlisted compound, inflected like its tail. */
+  private compoundReadings(word: string, strict = false): LemmaWithMorph[] | null {
+    if (word.length < MIN_COMPOUND_LENGTH || word.includes(" ")) return null;
+
+    const withHead = (length: number, readings: LemmaWithMorph[]) =>
+      readings.map((r) => ({
+        ...r,
+        lemma: word.slice(0, length) + r.lemma,
+        rank: this.lemmaCount, // unlisted, so rarer than every listed lemma
+      }));
+
+    const legur = LEGUR_TAIL.exec(word);
+    if (legur && !strict && legur.index >= MIN_COMPOUND_HEAD) {
+      const model = this.listedReadings(LEGUR_MODEL + legur[0]).filter(
+        (r) => r.pos === "lo"
+      );
+      if (model.length > 0) {
+        return withHead(legur.index, model.map((r) => ({ ...r, lemma: "legur" })));
+      }
+    }
+
+    // A hyphen marks the boundary: Suður-Afríkumenn → suður-afríkumaður.
+    const hyphen = word.lastIndexOf("-");
+    if (hyphen !== -1) {
+      const tail = strict ? null : this.compoundTail(word, hyphen + 1);
+      return tail && withHead(hyphen + 1, tail.readings);
+    }
+
+    for (let i = MIN_COMPOUND_HEAD; i <= word.length - MIN_COMPOUND_TAIL; i++) {
+      const tail = this.compoundTail(word, i, strict);
+      if (!tail) continue;
+      // A linking -s- belongs to the head: tvívetnis+kort, not tvívetni+skort.
+      const afterS = word[i] === "s" ? this.compoundTail(word, i + 1) : null;
+      return afterS && afterS.rank < tail.rank
+        ? withHead(i + 1, afterS.readings)
+        : withHead(i, tail.readings);
+    }
+    return null;
+  }
+
+  /** A dictionary word, or dictionary words back to back (lögreglu+stjóra). */
+  private isBuiltFromWords(text: string): boolean {
+    if (this.findWord(text) !== -1) return true;
+    for (let i = MIN_COMPOUND_TAIL; i < text.length - MIN_COMPOUND_TAIL; i++) {
+      if (this.findWord(text.slice(i)) !== -1 && this.isBuiltFromWords(text.slice(0, i))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Readings of `word` from position `i` on, if that can head a compound. */
+  private compoundTail(
+    word: string,
+    i: number,
+    strict = false
+  ): { readings: LemmaWithMorph[]; rank: number } | null {
+    const tail = word.slice(i);
+    const head = word.slice(0, i);
+    if (!VOWEL.test(head)) return null;
+    if (strict && (head.length < MIN_COMPOUND_TAIL || tail.length <= MIN_COMPOUND_TAIL)) {
+      return null;
+    }
+    if (tail.length < MIN_COMPOUND_TAIL || ENDINGS_NOT_TAILS.has(tail)) return null;
+    const idx = this.findWord(tail);
+    if (idx === -1) return null;
+    if (
+      (strict || (tail.length < MIN_TAIL_FOR_UNKNOWN_HEAD && !head.endsWith("-"))) &&
+      !this.isBuiltFromWords(head)
+    ) {
+      return null;
+    }
+
+    const ordinary = this.readingsAt(idx).filter((r) => !r.isName && !r.isRare);
+    // Compounds are overwhelmingly nominal; verbs only when nothing else fits.
+    const nominal = ordinary.filter((r) => r.pos === "no" || r.pos === "lo");
+    const pool =
+      nominal.length > 0 || strict ? nominal : ordinary.filter((r) => r.pos === "so");
+    if (pool.length === 0) return null;
+    const rank = Math.min(...pool.map((r) => r.rank!));
+    const limit = (rank + 1) * TAIL_RANK_RATIO;
+    return { readings: pool.filter((r) => r.rank! + 1 <= limit), rank };
   }
 
   /**
@@ -406,8 +565,10 @@ export class BinaryLemmatizer implements LemmatizerLike, BigramProvider {
 
   /**
    * Unpack entry based on binary format version.
-   * Version 1: bits 0-3=pos, bits 4-23=lemmaIdx
-   * Version 2: bits 0-3=pos, bits 4-6=case, bits 7-8=gender, bit 9=number, bits 10-29=lemmaIdx
+   * Odd versions (compact): bits 0-3=pos, bits 4-23=lemmaIdx
+   * Even versions (morph): bits 0-3=pos, bits 4-6=case, bits 7-8=gender, bit 9=number, bits 10-29=lemmaIdx
+   * Versions 3 and 4 add bit 30, a reading indexing should skip, and bit 31,
+   * a reading that exists only as a proper noun.
    */
   private unpackEntry(entry: number): {
     lemmaIdx: number;
@@ -415,78 +576,70 @@ export class BinaryLemmatizer implements LemmatizerLike, BigramProvider {
     caseCode: number;
     genderCode: number;
     numberCode: number;
+    isName: boolean;
+    isRare: boolean;
   } {
-    if (this.version === 1) {
+    const isName = this.version >= 3 && entry >>> 31 === 1;
+    const isRare = this.version >= 3 && ((entry >>> 30) & 1) === 1;
+    if (!this.hasMorphFeatures()) {
       return {
-        lemmaIdx: entry >>> 4,
+        lemmaIdx: (entry >>> 4) & 0xfffff,
         posCode: entry & 0xf,
         caseCode: 0,
         genderCode: 0,
         numberCode: 0,
+        isName,
+        isRare,
       };
     }
-    // Version 2
     return {
-      lemmaIdx: entry >>> 10,
+      lemmaIdx: (entry >>> 10) & 0xfffff,
       posCode: entry & 0xf,
       caseCode: (entry >>> 4) & 0x7,
       genderCode: (entry >>> 7) & 0x3,
       numberCode: (entry >>> 9) & 0x1,
+      isName,
+      isRare,
     };
   }
 
   /**
    * Look up lemmas with their word class (POS) tags.
    * Duplicates are removed (same lemma+pos with different morph features).
+   * Unlisted compounds are resolved through their last constituent.
    */
   lemmatizeWithPOS(word: string): LemmaWithPOS[] {
-    const normalized = word.toLowerCase();
-    const idx = this.findWord(normalized);
-
-    if (idx === -1) {
-      return [];
-    }
-
-    const start = this.entryOffsets[idx];
-    const end = this.entryOffsets[idx + 1];
     const seen = new Set<string>();
     const result: LemmaWithPOS[] = [];
-
-    for (let i = start; i < end; i++) {
-      const { lemmaIdx, posCode } = this.unpackEntry(this.entries[i]);
-      const lemma = this.getLemma(lemmaIdx);
-      const pos = CODE_TO_POS[posCode] ?? ("" as WordClass);
-      const key = `${lemma}:${pos}`;
-
-      if (!seen.has(key)) {
-        seen.add(key);
-        // The lemma table is sorted by corpus frequency at build time, so the
-        // lemma index doubles as a frequency rank.
-        result.push({ lemma, pos, rank: lemmaIdx });
-      }
+    for (const { morph: _, ...reading } of this.lemmatizeWithMorph(word)) {
+      const key = `${reading.lemma}:${reading.pos}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      result.push(reading);
     }
-
     return result;
   }
 
   /**
    * Look up lemmas with word class and morphological features.
-   * Only available with version 2 binary format.
+   * Features are only present when the binary was built with them.
+   * Unlisted compounds are resolved through their last constituent.
    */
   lemmatizeWithMorph(word: string): LemmaWithMorph[] {
     const normalized = word.toLowerCase();
+    const listed = this.listedReadings(normalized);
+    return listed.length > 0 ? listed : this.compoundReadings(normalized) ?? [];
+  }
+
+  private listedReadings(normalized: string): LemmaWithMorph[] {
     const idx = this.findWord(normalized);
+    return idx === -1 ? [] : this.readingsAt(idx);
+  }
 
-    if (idx === -1) {
-      return [];
-    }
-
-    const start = this.entryOffsets[idx];
-    const end = this.entryOffsets[idx + 1];
+  private readingsAt(idx: number): LemmaWithMorph[] {
     const result: LemmaWithMorph[] = [];
-
-    for (let i = start; i < end; i++) {
-      const { lemmaIdx, posCode, caseCode, genderCode, numberCode } =
+    for (let i = this.entryOffsets[idx]; i < this.entryOffsets[idx + 1]; i++) {
+      const { lemmaIdx, posCode, caseCode, genderCode, numberCode, isName, isRare } =
         this.unpackEntry(this.entries[i]);
 
       const morph: MorphFeatures = {};
@@ -501,11 +654,14 @@ export class BinaryLemmatizer implements LemmatizerLike, BigramProvider {
       result.push({
         lemma: this.getLemma(lemmaIdx),
         pos: CODE_TO_POS[posCode] ?? ("" as WordClass),
+        // The lemma table is sorted by corpus frequency at build time, so the
+        // lemma index doubles as a frequency rank.
         rank: lemmaIdx,
-        morph: Object.keys(morph).length > 0 ? morph : undefined,
+        morph: this.hasMorphFeatures() && Object.keys(morph).length > 0 ? morph : undefined,
+        ...(isName && { isName }),
+        ...(isRare && { isRare }),
       });
     }
-
     return result;
   }
 
@@ -513,7 +669,7 @@ export class BinaryLemmatizer implements LemmatizerLike, BigramProvider {
    * Check if morphological features are available (version 2+).
    */
   hasMorphFeatures(): boolean {
-    return this.version >= 2;
+    return this.version % 2 === 0;
   }
 
   /**
@@ -587,6 +743,25 @@ export class BinaryLemmatizer implements LemmatizerLike, BigramProvider {
   }
 
   /**
+   * Whether an unlisted word form resolves through a known tail
+   * (froskmennirnir → frosk + maður). False for dictionary words.
+   *
+   * @param strict - Also require the head to consist of dictionary words
+   */
+  isCompound(word: string, strict = false): boolean {
+    const normalized = word.toLowerCase();
+    return (
+      this.findWord(normalized) === -1 &&
+      this.compoundReadings(normalized, strict) !== null
+    );
+  }
+
+  /** Every word form in the model, in code-point order. */
+  *wordForms(): Generator<string> {
+    for (let i = 0; i < this.wordCount; i++) yield this.getWord(i);
+  }
+
+  /**
    * Get the total number of lemmas in the database.
    */
   get lemmaCountValue(): number {
@@ -611,7 +786,7 @@ export class BinaryLemmatizer implements LemmatizerLike, BigramProvider {
    * Get raw buffer size (approximate memory usage).
    */
   get bufferSize(): number {
-    return this.buffer.byteLength;
+    return this.byteLength;
   }
 
   /**

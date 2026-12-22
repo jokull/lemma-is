@@ -28,9 +28,7 @@ const dataPath =
   join(projectRoot, "data-dist", "lemma-is.bin");
 const buffer = readFileSync(dataPath);
 const { BinaryLemmatizer } = await import("../../src/binary-lemmatizer.js");
-const lemmatizer = BinaryLemmatizer.loadFromBuffer(
-  buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength)
-);
+const lemmatizer = BinaryLemmatizer.loadFromBuffer(buffer);
 
 // Prepare word list
 const allText = CORPUS.map(s => s.text).join(" ");

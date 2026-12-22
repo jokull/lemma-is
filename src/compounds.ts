@@ -12,7 +12,8 @@
  * 4. Score by part lengths (prefer balanced splits)
  */
 
-import type { LemmaWithMorph, LemmatizerLike } from "./types.js";
+import { ENDINGS_NOT_TAILS } from "./binary-lemmatizer.js";
+import type { LemmaWithMorph, LemmatizeOptions, LemmatizerLike } from "./types.js";
 import { BloomFilter, type BloomFilterOptions } from "./bloom.js";
 
 /**
@@ -168,6 +169,19 @@ export const PROTECTED_LEMMAS = new Set([
   "höfundur",
   "pólitískur",
   "tiltekinn",
+  // Frequent words whose parts say nothing about them, from an audit of the
+  // most common splits in modern news text (GreynirCorpus)
+  "ástæða", "sérstaklega", "sérstaklegur", "opinber", "opinbera", "opinberlega",
+  "auðvitað", "starfsemi", "möguleiki", "náttúra", "náttúrulega", "náttúrulegur",
+  "barátta", "herbergi", "rannsókn", "rannsaka", "manneskja", "töluvert",
+  "október", "milljón", "þjálfari", "skipulag", "skipuleggja", "skilyrði",
+  "einkenna", "einkenni", "samtök", "tilkynning", "markmið", "leiðtogi",
+  "staðfestur", "staðfesta", "kjölfar", "verksmiðja", "síðastliðinn",
+  "fyrrverandi", "bandaríki", "bandarískur", "grundvöllur", "samkomulag",
+  "skemmtilegur", "nauðsynlegur", "gríðarlegur", "sjálfsagður", "sannleikur",
+  "hæfileiki", "skilgreina", "áratugur", "fulltrúi", "staðreynd", "athyglisverður",
+  "sunnudagur", "mánudagur", "þriðjudagur", "miðvikudagur", "fimmtudagur",
+  "föstudagur", "laugardagur",
 ]);
 
 export interface CompoundSplit {
@@ -373,7 +387,42 @@ export const PRODUCTIVE_PREFIXES: Record<string, string | null> = {
   endur: null, // re- (endurskoða is not önd + skoða)
   utanríkis: null,
   innanríkis: null,
+  samgöngu: "samgöngur", // plural-only headword; the stem itself is unlisted
 };
+
+/**
+ * Particles that open words without carrying searchable meaning. Together
+ * with prepositions they are never indexed, and a particle plus a simplex is
+ * a word of its own, not a compound: viðtal (interview) is not tal, fyrirtæki
+ * (company) is not tæki. A particle before a compound still leaves the
+ * compound searchable (yfirlögregluþjónn → lögregluþjónn).
+ */
+const PARTICLES = new Set([
+  "upp", "niður", "inn", "út", "fram", "aftur", "áfram", "saman", "sam", "burt",
+  "heim", "ofan", "neðan", "utan", "innan", "jafn", "svo", "mis", "fjöl", "for",
+  "and", "frum", "ör", "van", "tor", "al", "all", "ein", "einn", "eins",
+  "tví", "þrí", "hvar", "þar", "hér", "hve", "sí", "ný", "síð", "full", "hálf",
+]);
+
+/** Icelandic patronymics; stjúpsonur, tengdadóttir and the like end in full nouns. */
+const PATRONYMIC = /(?:s|ar|u|a)(?:son|dóttir)$/;
+
+/** A constituent this short must be a common word (mál, bær), not a rare one (ark, api). */
+const SHORT_PART = 3;
+const SHORT_PART_MAX_RANK = 6000;
+const COMMON_PART_RANK = 1500;
+/** Shorter tails that are not in headword form must be common words. */
+const MIN_PLURAL_TAIL = 7;
+/**
+ * Second elements of given names. They are names as a whole (Sigurður is not
+ * sig + Urður), unlike place and company names (Sniðfoss, Myndmiðlun).
+ */
+const GIVEN_NAME =
+  /(?:urður|arður|varður|gerður|mundur|hildur|ríður|björg|geir|geirr|dís|rún|valdur|finnur|steinn|laug|laugur|leifur|þór|þóra|jón|bergur|björn|hjálmur|veig|brandur|grímur|unnur|rós|vin|marr?|fríður|gunnur|bjartur|oddur|ólfur|lína)$/;
+/** A part missing from the dictionary must be this long to pass as a compound. */
+const MIN_DERIVED_PART = 7;
+/** Shorter names inside words are coincidence (mill+jón, mor+gunnur). */
+const MIN_NAME_PART = 5;
 
 /**
  * Parts at least this long are decomposed further (recursive splitting).
@@ -386,7 +435,7 @@ const RECURSE_MIN_LENGTH = 10;
  * corpus-frequency rank is this many times worse than the best reading
  * (stjór next to stjóri, herri next to herra, alþing next to alþingi).
  */
-const RARE_HOMOGRAPH_RATIO = 10;
+const RARE_HOMOGRAPH_RATIO = 3;
 /** Word classes that can be a compound constituent at all. */
 const OPEN_CLASS = new Set<string>(["no", "lo", "so"]);
 /**
@@ -397,6 +446,8 @@ const OPEN_CLASS = new Set<string>(["no", "lo", "so"]);
 const LEFT_CLASS = new Set<string>(["no", "lo", "so", "ao", "fs", "to", "fn"]);
 
 interface SplitCandidate {
+  /** Left side is a particle; see PARTICLES. */
+  particle: boolean;
   leftParts: string[];
   rightParts: string[];
   score: number;
@@ -406,6 +457,8 @@ interface PartReading {
   lemmas: string[];
   /** Best (lowest) corpus-frequency rank among the lemmas, or Infinity. */
   rank: number;
+  /** Every reading is a preposition, adverb-like particle or pronoun. */
+  particle?: boolean;
 }
 
 /** 0..1 plausibility of a constituent from its frequency rank (1 = top). */
@@ -413,6 +466,9 @@ function rankPlausibility(rank: number): number {
   if (!Number.isFinite(rank)) return 0;
   return Math.max(0, 1 - Math.log10(rank + 1) / 6);
 }
+
+/** The readings documents are indexed under; see LemmatizeOptions. */
+const INDEX_READINGS: LemmatizeOptions = { names: "capitalized", rareReadings: false };
 
 export class CompoundSplitter {
   private lemmatizer: LemmatizerLike;
@@ -463,8 +519,14 @@ export class CompoundSplitter {
     if (primaryLemma && PROTECTED_LEMMAS.has(primaryLemma)) {
       return this.noSplit(word, directLemmas);
     }
-    if (PROTECTED_LEMMAS.has(normalized)) {
+    if (PROTECTED_LEMMAS.has(normalized) || PATRONYMIC.test(primaryLemma ?? normalized)) {
       return this.noSplit(word, directLemmas);
+    }
+    if (GIVEN_NAME.test(primaryLemma ?? normalized)) {
+      const readings = this.lemmatizer.lemmatizeWithPOS?.(normalized) ?? [];
+      if (readings.length > 0 && readings.every((r) => r.isName)) {
+        return this.noSplit(word, directLemmas);
+      }
     }
     const overrideParts = ALWAYS_SPLIT_OVERRIDES[normalized];
     if (overrideParts) {
@@ -495,7 +557,7 @@ export class CompoundSplitter {
     const cached = this.headwordSplitCache.get(lemma);
     if (cached) return cached;
 
-    const directLemmas = this.lemmatizer.lemmatize(lemma);
+    const directLemmas = this.lemmatizer.lemmatize(lemma, INDEX_READINGS);
     const self = this.noSplit(lemma, directLemmas);
     // Cycle guard: a part whose decomposition is in progress is a no-split.
     this.headwordSplitCache.set(lemma, self);
@@ -506,7 +568,7 @@ export class CompoundSplitter {
     let result = this.curated(lemma, lemma, directLemmas);
     if (!result) {
       result = self;
-      const best = this.bestCandidate(lemma, this.headClasses(lemma));
+      const best = this.bestCandidate(lemma, this.headClasses(lemma), true);
       if (best) {
         const parts = [...new Set([...best.leftParts, ...best.rightParts])];
         for (const part of [...parts]) {
@@ -547,12 +609,13 @@ export class CompoundSplitter {
     const readings = this.lemmatizer.lemmatizeWithPOS?.(word);
     if (!readings || readings.length === 0) return null;
     const classes = new Set<string>();
-    for (const r of readings) if (OPEN_CLASS.has(r.pos)) classes.add(r.pos);
+    for (const r of readings) if (!r.isName && !r.isRare && OPEN_CLASS.has(r.pos)) classes.add(r.pos);
     return classes.size > 0 ? classes : null;
   }
 
   private shouldRecurse(part: string): boolean {
     if (part.length >= RECURSE_MIN_LENGTH) return true;
+    if (this.lemmatizer.isKnown?.(part) === false) return true;
     for (const prefix of Object.keys(PRODUCTIVE_PREFIXES)) {
       if (
         part.startsWith(prefix) &&
@@ -576,7 +639,7 @@ export class CompoundSplitter {
    */
   split(word: string): CompoundSplit {
     const normalized = word.toLowerCase();
-    const directLemmas = this.lemmatizer.lemmatize(word);
+    const directLemmas = this.lemmatizer.lemmatize(word, INDEX_READINGS);
     const primaryLemma = directLemmas[0]?.toLowerCase();
 
     const curated = this.curated(word, normalized, directLemmas);
@@ -655,7 +718,8 @@ export class CompoundSplitter {
    */
   private bestCandidate(
     normalized: string,
-    headClasses: Set<string> | null
+    headClasses: Set<string> | null,
+    headword = false
   ): SplitCandidate | null {
     if (normalized.length < this.minPartLength * 2) {
       return null;
@@ -672,7 +736,7 @@ export class CompoundSplitter {
       const leftPart = normalized.slice(0, i);
       const rightPart = normalized.slice(i);
 
-      consider(this.trySplit(leftPart, rightPart, headClasses));
+      consider(this.trySplit(leftPart, rightPart, headClasses, headword));
 
       // Try with linking letters removed from split point
       if (this.tryLinkingLetters) {
@@ -681,7 +745,8 @@ export class CompoundSplitter {
             const result = this.trySplit(
               leftPart.slice(0, -1),
               rightPart,
-              headClasses
+              headClasses,
+              headword
             );
             if (result) {
               // Slightly lower score for linked compounds
@@ -691,7 +756,13 @@ export class CompoundSplitter {
         }
       }
     }
-    return best;
+    // A particle plus a simplex is one word; plus a compound, the compound
+    // is worth finding.
+    const chosen = best as SplitCandidate | null;
+    if (chosen?.particle && !chosen.rightParts.some((p) => this.headwordSplit(p).isCompound)) {
+      return null;
+    }
+    return chosen;
   }
 
   /**
@@ -705,7 +776,7 @@ export class CompoundSplitter {
 
     const allParts: string[] = [];
     for (const part of parts) {
-      const lemmas = this.lemmatizer.lemmatize(part);
+      const lemmas = this.lemmatizer.lemmatize(part, INDEX_READINGS);
       allParts.push(...lemmas);
     }
 
@@ -719,6 +790,18 @@ export class CompoundSplitter {
       confidence: 0.9,
       isCompound: true,
     };
+  }
+
+  /** A dictionary word, or a compound that resolves to one. */
+  private isWord(part: string): boolean {
+    return (
+      this.lemmatizer.isKnown?.(part) === true ||
+      (part.length >= MIN_DERIVED_PART && this.lemmatizer.isCompound?.(part, true) === true)
+    );
+  }
+
+  private isLemma(lemma: string): boolean {
+    return this.knownLemmas.has(lemma) || this.lemmatizer.isCompound?.(lemma, true) === true;
   }
 
   /**
@@ -766,10 +849,20 @@ export class CompoundSplitter {
     if (!readings) {
       const lemmas = [
         ...new Set(
-          this.lemmatizer.lemmatize(part).filter((l) => this.knownLemmas.has(l))
+          this.lemmatizer.lemmatize(part, INDEX_READINGS).filter((l) => this.knownLemmas.has(l))
         ),
       ];
       return { lemmas, rank: Number.POSITIVE_INFINITY };
+    }
+
+    if (
+      !tail &&
+      (PARTICLES.has(part) ||
+        readings.some((r) => r.pos === "fs" && !r.isRare) ||
+        (readings.length > 0 &&
+          readings.every((r) => r.pos === "fn" && r.lemma !== "sjálfur")))
+    ) {
+      return { lemmas: [], rank: Number.POSITIVE_INFINITY, particle: true };
     }
 
     const byLemma = new Map<
@@ -777,8 +870,16 @@ export class CompoundSplitter {
       { noun: boolean; genitive: boolean; rank: number }
     >();
     for (const r of readings as LemmaWithMorph[]) {
+      if (r.isRare || (r.isName && part.length < MIN_NAME_PART)) continue;
       const lemma = r.lemma.toLowerCase();
-      if (!this.knownLemmas.has(lemma) || NEVER_PART_LEMMAS.has(lemma)) continue;
+      if (!this.isLemma(lemma) || NEVER_PART_LEMMAS.has(lemma)) continue;
+      if (
+        part.length <= SHORT_PART &&
+        r.rank !== undefined &&
+        r.rank > SHORT_PART_MAX_RANK
+      ) {
+        continue;
+      }
       if (tail) {
         // Right-headed: the tail shares a word class with the whole.
         if (headClasses ? !headClasses.has(r.pos) : !OPEN_CLASS.has(r.pos)) continue;
@@ -825,18 +926,19 @@ export class CompoundSplitter {
   private trySplit(
     leftPart: string,
     rightPart: string,
-    headClasses: Set<string> | null
+    headClasses: Set<string> | null,
+    headword = false
   ): SplitCandidate | null {
     // A compound part must be a real dictionary word form. Reject parts that
     // only resolve via the unknown-form suffix fallback — e.g. "slán" in
     // "húsnæðislán" must not pass as "slá" (strike) through suffix stripping,
     // or the correct "lán" split would lose to a nonsense one.
-    if (!this.lemmatizer.isKnown?.(rightPart)) {
+    if (!this.isWord(rightPart)) {
       return null;
     }
     const prefixLemma = PRODUCTIVE_PREFIXES[leftPart];
     const isPrefix = prefixLemma !== undefined;
-    if (!isPrefix && !this.lemmatizer.isKnown?.(leftPart)) {
+    if (!isPrefix && !PARTICLES.has(leftPart) && !this.isWord(leftPart)) {
       return null;
     }
 
@@ -847,9 +949,26 @@ export class CompoundSplitter {
     const leftKnown = left.lemmas;
     const rightKnown = right.lemmas;
 
-    if ((!isPrefix && leftKnown.length === 0) || rightKnown.length === 0) {
+    const particle = !isPrefix && left.particle === true;
+    if ((!isPrefix && !particle && leftKnown.length === 0) || rightKnown.length === 0) {
       return null;
     }
+
+    // The tail of a headword is in headword form. Anything else is either a
+    // plural-only headword (samningaviðræður → viðræða) or a coincidence
+    // (þjófnaður → naðra), told apart by how common the tail is.
+    const inflectedTail = !rightKnown.includes(rightPart);
+    if (
+      inflectedTail &&
+      headword &&
+      rightPart.length < MIN_PLURAL_TAIL &&
+      right.rank > SHORT_PART_MAX_RANK
+    ) {
+      return null;
+    }
+
+    // vesaling + arnir is an inflected noun, not a compound with örn.
+    if (inflectedTail && ENDINGS_NOT_TAILS.has(rightPart)) return null;
 
     // Reject derivational-suffix splits: the right part is an agent-noun /
     // adverb / diminutive suffix, never a genuine compound part (kennari →
@@ -897,21 +1016,35 @@ export class CompoundSplitter {
 
     // Factor 5: Minimum part length requirement
     // Very short parts (2-3 chars) get a penalty
-    if (leftPart.length < 4 || rightPart.length < 4) {
+    // unless they are everyday words (byrjunar + lið, not byrjun + arlið)
+    const isWeak = (part: string, rank: number) =>
+      part.length < 4 && !(rank < COMMON_PART_RANK);
+    if (isWeak(leftPart, left.rank) || isWeak(rightPart, right.rank)) {
       score -= 0.15;
     }
 
-    // Factor 6: constituent plausibility from corpus-frequency rank (5%).
+    // Factor 6: constituent plausibility from corpus-frequency rank (20%).
     // Breaks near-ties toward frequent constituents: höfuðborg + svæði over
-    // höfuð + borgarsvæði, ríkis + lögregla over ríkislög + regla.
+    // höfuð + borgarsvæði, byrjunar + lið over byrjun + arlið.
     const ranks = [left.rank, right.rank].filter((r) => Number.isFinite(r));
     if (ranks.length > 0) {
       score +=
         (ranks.reduce((a, r) => a + rankPlausibility(r), 0) / ranks.length) *
-        0.05;
+        0.2;
     }
 
+    if (inflectedTail && headword) score -= 0.15;
+
+    // Prefer listed constituents: húsnæðislán + regla over húsnæði + lánaregla.
+    for (const part of isPrefix || particle ? [rightPart] : [leftPart, rightPart]) {
+      if (!this.lemmatizer.isKnown?.(part)) score -= part === rightPart ? 0.35 : 0.2;
+    }
+
+    // Prefer a real constituent: fyrirtækja+skrá over fyrir+tækjaskrá.
+    if (particle) score -= 0.3;
+
     return {
+      particle,
       leftParts: leftKnown,
       rightParts: rightKnown,
       score: Math.max(0, score), // Ensure non-negative

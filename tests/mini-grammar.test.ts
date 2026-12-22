@@ -408,7 +408,7 @@ describe("BinaryLemmatizer morph features", () => {
 
   it("reports version", () => {
     const version = lemmatizer.getVersion();
-    expect(version).toBe(2); // Binary now has morph features
+    expect(version).toBe(4); // morph features + name/rare flags
   });
 
   it("hasMorphFeatures returns true for v2", () => {

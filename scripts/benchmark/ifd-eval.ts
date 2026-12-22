@@ -54,9 +54,7 @@ function parseArgs(): Args {
 
 function loadLemmatizer(path: string): BinaryLemmatizer {
   const buffer = readFileSync(path);
-  return BinaryLemmatizer.loadFromBuffer(
-    buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength)
-  );
+  return BinaryLemmatizer.loadFromBuffer(buffer);
 }
 
 function initAgg() {

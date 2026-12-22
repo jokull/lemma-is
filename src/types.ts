@@ -115,6 +115,10 @@ export interface LemmaWithPOS {
    * Set by BinaryLemmatizer; absent for lemmatizers without frequency data.
    */
   rank?: number;
+  /** The reading exists only as a proper noun (Einar), never as a common word. */
+  isName?: boolean;
+  /** The reading does not occur in modern text (á → ær); indexing skips it. */
+  isRare?: boolean;
 }
 
 /**
@@ -124,16 +128,33 @@ export interface LemmaWithMorph extends LemmaWithPOS {
   morph?: MorphFeatures;
 }
 
+export interface LemmatizeOptions {
+  /**
+   * When a form is both a common word and a name ("einar" / "Einar"):
+   * - "always" (default): return both, for queries typed in lowercase
+   * - "capitalized": return the name only if the input is capitalized
+   */
+  names?: "always" | "capitalized";
+  /**
+   * Include readings that are theoretically possible but do not occur in
+   * modern text ("á" as a form of ær, "hún" as a form of húnn). Default: true.
+   * Indexing leaves them out. A word whose only readings are rare keeps them.
+   */
+  rareReadings?: boolean;
+}
+
 /**
  * Interface for lemmatizer-like objects.
  * Used to avoid circular dependency between modules.
  */
 export interface LemmatizerLike {
-  lemmatize(word: string): string[];
+  lemmatize(word: string, options?: LemmatizeOptions): string[];
   lemmatizeWithPOS?(word: string): LemmaWithPOS[];
   lemmatizeWithMorph?(word: string): LemmaWithMorph[];
   /** True if the word form is in the dictionary (no unknown-form fallback). */
   isKnown?(word: string): boolean;
+  /** True if an unlisted word resolves through a dictionary word at its end. */
+  isCompound?(word: string, strict?: boolean): boolean;
 }
 
 /**

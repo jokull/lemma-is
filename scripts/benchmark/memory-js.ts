@@ -48,9 +48,7 @@ const dataPath =
 const dataFileSizeBytes = statSync(dataPath).size;
 const buffer = readFileSync(dataPath);
 const { BinaryLemmatizer } = await import("../../src/binary-lemmatizer.js");
-const lemmatizer = BinaryLemmatizer.loadFromBuffer(
-  buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength)
-);
+const lemmatizer = BinaryLemmatizer.loadFromBuffer(buffer);
 
 // Measure after loading
 forceGC();

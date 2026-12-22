@@ -4,6 +4,34 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-22
+
+Better recall with less junk, measured by search instead of lemma accuracy on four gold corpora (`EXPERIMENTS.md` E3–E7). On held-out news text, one-word queries find 98.9% of the relevant sentences with the core model (was 93.2%) and 99.1% with the full one (was 97.8%), with about a quarter fewer wrong terms. **Index-affecting: consumers should reindex. The new binaries need the new runtime; older runtimes refuse them.**
+
+### Added
+
+- **Unlisted compounds are lemmatized through their last part**: `vindorkuverkefna` → `vindorkuverkefni`, `froskmennirnir` → `froskmaður`, `Suður-Afríkumenn` → `suður-afríkumaður`. Also in `lemmatizeWithPOS`/`lemmatizeWithMorph`, which returned nothing for these. New: `isCompound(word)`, `resolveCompound(word)`, `wordForms()`.
+- **Rare readings** (`isRare`): readings BÍN marks as obsolete, poetic, dialectal or wrong, and readings that never occur in 20 or more gold-tagged occurrences of a form (`á` → `ær`, `hún` → `húnn`). `lemmatize()` still returns them, `processText` and everything built on it leave them out. `rareReadings: true` brings them back.
+- **Name readings** (`isName`): `Einar` the name is kept next to `einar` the pronoun. Documents index names from capitalized words only, queries match them in any case. Option `names`.
+- `scripts/benchmark/retrieval-eval.ts` (`pnpm benchmark:retrieval`) and `scripts/build-core.mts`.
+
+### Changed
+
+- **Data source is BÍN's Kristín format** (KRISTINsnid.csv, 2026-12-14), which carries the grades, registers and cross-references used above. Spelling variants share one lemma (`skrítinn` → `skrýtinn`).
+- **Core binary**: 9.1 MB, was 10.0. 114,000 of its 350,000 forms never occurred in the corpus and were there because they start with "a"; it now completes the paradigms of common words and leaves out compounds the runtime resolves.
+- **`loadFromBuffer` accepts a `Buffer`/`Uint8Array` and reads it in place.** The README told you to pass `buffer.buffer.slice(...)`, which copies: 220 MB instead of 110 for the full model until the first copy is collected.
+- **Lookups compare bytes** instead of decoding strings. `processText` is about 1.7–2x faster.
+- **Compound parts**: a particle or preposition plus a simple word is not split (`viðtal`, `fyrirtæki`, `meðalhóf`), nor are given names and patronymics. The tail of a headword must be in headword form or be a common word, frequency weighs more in choosing the seam, and frequent lexicalized words (`rannsókn`, `ástæða`, weekdays, …) are protected. Parts per word drop by about a third.
+- **Best guess** (`disambiguated`): ignores rare readings, reads a capital inside a sentence as a name.
+
+### Fixed
+
+- With `removeStopwords`, nouns and verbs spelled like a stopword were dropped in every form: `sumarið`, `vorið`, `mótið`, `bakið`, `minntist`, `nam`.
+- Acronyms (`BBC`, `FH`) were not indexed at all.
+- `isContentHomograph(lemma, surface, lemmatizer)` is exported, for code that filters `processText` tokens itself.
+- `nr.` indexes `nr`, so a query without the period matches.
+- Core dropped the right lemma of some known words when it equalled a suffix-stripped guess.
+
 ## [0.13.0] - 2026-11-11
 
 Tuned by blind A/B on the althingi-search corpus (11,974 parliamentary speeches); experiments, verdicts and rejected directions are recorded in `EXPERIMENTS.md` (E1, E2). Net: P@5 parity-to-better (≈0.797 vs 0.788 on 49 judged queries), matter-title MRR 0.809 → 0.842, no regressions on 15 tied queries. **Index-affecting: consumers should reindex.**

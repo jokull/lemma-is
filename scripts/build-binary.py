@@ -9,7 +9,7 @@ Binary File Layout:
 ┌─────────────────────────────────┐
 │ Header (32 bytes)               │
 │ - magic: 0x4C454D41 ("LEMA")    │
-│ - version: 2                    │
+│ - version: 3 compact, 4 morph   │
 │ - stringPoolSize: u32           │
 │ - lemmaCount: u32               │
 │ - wordCount: u32                │
@@ -74,17 +74,26 @@ import gzip
 import json
 import struct
 from collections import defaultdict
+from difflib import SequenceMatcher
 from pathlib import Path
 
 DATA_DIR = Path(__file__).parent.parent / "data"
 DIST_DIR = Path(__file__).parent.parent / "data-dist"
-SRC_FILE = DATA_DIR / "SHsnid.csv"
+# Kristín format: the Sigrún format plus correctness grades, register labels and
+# cross-references between variant spellings.
+SRC_FILE = DATA_DIR / "KRISTINsnid.csv"
+ATTESTED_CORPUS = DATA_DIR / "ud" / "GC" / "is_gc-ud-train.conllu"
 UNIGRAMS_FILE = DIST_DIR / "unigrams.json.gz"
 BIGRAMS_FILE = DIST_DIR / "bigrams.json.gz"
 OUTPUT_FILE = DIST_DIR / "lemma-is.bin"
 
 MAGIC = 0x4C454D41  # "LEMA" in little-endian
-VERSION = 2  # Version 2 adds case/gender/number; may be overridden via CLI
+# Odd versions are compact (no morph), even versions carry case/gender/number.
+# 3 and 4 add NAME_FLAG and RARE_FLAG; 1 and 2 are the same layouts without it.
+VERSION_COMPACT = 3
+VERSION_MORPH = 4
+RARE_FLAG = 1 << 30  # reading that indexing should skip (á -> ær, hún -> húnn)
+NAME_FLAG = 1 << 31  # reading exists only as a proper noun (Einar vs einar)
 
 # POS code mapping (same as build-data.py)
 POS_MAP = {
@@ -222,6 +231,91 @@ def load_bigrams():
         return json.load(f)
 
 
+# Register labels for words absent from ordinary modern Icelandic: obsolete,
+# archaic, ancient, poetic, rare, dialectal, misspelt. Informal (OFOR), taboo
+# and derogatory words are in real use and stay ordinary.
+RARE_REGISTERS = {'URE', 'GAM', 'FORN', 'SKALD', 'SJALD', 'STAD', 'VILLA'}
+# A form this common in the gold corpus that never once has a given reading is
+# taken as evidence against it. Checked on IFD: of 254,346 tokens, 84 lose the
+# right lemma while 27% of the wrong ones disappear (EXPERIMENTS.md E5).
+MIN_ATTESTED = 20
+# Cross-references also link synonyms (alúmíníum -> ál); only spelling variants
+# this similar are merged.
+MIN_VARIANT_SIMILARITY = 0.75
+
+
+def load_words():
+    """First record of every BÍN entry: id -> (lemma, pos, grade, registers, ref)."""
+    words = {}
+    with open(SRC_FILE, 'r', encoding='utf-8') as f:
+        for line in f:
+            lemma, bin_id, word_class, _, grade, register, _, ref, _ = line.split(';', 8)
+            if bin_id not in words:
+                pos = POS_MAP.get(word_class, word_class[:2])
+                words[bin_id] = (lemma, pos, grade, set(register.split(',')), ref)
+    return words
+
+
+def is_rare_word(word):
+    _, _, grade, registers, _ = word
+    return grade in ('0', '5') or bool(registers & RARE_REGISTERS)
+
+
+def merge_variants(words, unigram_freqs):
+    """
+    Map entries to the spelling they should be indexed under: non-standard
+    variants to the standard word BÍN points to, and equally correct pairs
+    (sannleiki / sannleikur) to the more frequent one.
+    """
+    def standard(word):
+        return word[2] == '1' and not is_rare_word(word)
+
+    def step(bin_id):
+        word = words[bin_id]
+        target = words.get(word[4])
+        if not target or target[1] != word[1]:
+            return None
+        if ' ' in target[0]:  # einskonar → "eins konar" is no search term
+            return None
+        a, b = word[0].lower(), target[0].lower()
+        if a == b or SequenceMatcher(None, a, b).ratio() < MIN_VARIANT_SIMILARITY:
+            return None
+        if standard(target) and not standard(word):
+            return word[4]
+        if standard(target) and (unigram_freqs.get(b, 0), b) > (unigram_freqs.get(a, 0), a):
+            return word[4]
+        return None
+
+    canonical = {}
+    for bin_id in words:
+        current, visited = bin_id, {bin_id}
+        while (following := step(current)) and following not in visited:
+            visited.add(following)
+            current = following
+        if current != bin_id:
+            canonical[bin_id] = words[current][0]
+    return canonical
+
+
+def load_attested():
+    """Form counts and (form, lemma) pairs from the GreynirCorpus gold training split."""
+    if not ATTESTED_CORPUS.exists():
+        raise SystemExit(f"Error: {ATTESTED_CORPUS} not found (see README, Building Data)")
+    counts = defaultdict(int)
+    pairs = set()
+    with open(ATTESTED_CORPUS, 'r', encoding='utf-8') as f:
+        for line in f:
+            cols = line.split('\t')
+            if len(cols) < 6 or not cols[0].isdigit() or cols[2] == '_':
+                continue
+            form, lemma = cols[1].lower(), cols[2].lower()
+            if '-' not in form:
+                lemma = lemma.replace('-', '')  # compound seams: leigu-verð
+            counts[form] += 1
+            pairs.add((form, lemma))
+    return counts, pairs
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Build lemma-is binary data file")
     parser.add_argument(
@@ -261,7 +355,7 @@ def main():
     output_path = Path(args.output)
     include_bigrams = not args.no_bigrams
     include_morph = not args.no_morph
-    version = 2 if include_morph else 1
+    version = VERSION_MORPH if include_morph else VERSION_COMPACT
 
     print("Build options:")
     print(f"  Output: {output_path}")
@@ -294,51 +388,77 @@ def main():
 
     word_cap = defaultdict(set)  # lemmas with any capitalized (proper-noun) source
     word_common = defaultdict(set)  # lemmas with any lowercase (common) source
+    definite_forms = set()  # common-noun forms with the suffixed article (skólinn)
+
+    words = load_words()
+    canonical = merge_variants(words, unigram_freqs)
+    print(f"  {len(words):,} entries, {len(canonical):,} merged into another spelling")
+    # A lemma is rare only if every entry with that spelling is.
+    ordinary_lemmas = {
+        canonical.get(bin_id, word[0]).lower()
+        for bin_id, word in words.items()
+        if not is_rare_word(word) or bin_id in canonical
+    }
 
     with open(SRC_FILE, 'r', encoding='utf-8') as f:
-        reader = csv.reader(f, delimiter=';')
+        reader = csv.reader(f, delimiter=';', quoting=csv.QUOTE_NONE)
         for i, row in enumerate(reader):
-            if len(row) >= 6:
-                # SHsnid.csv format: lemma;id;word_class;domain;word_form;mark
-                lemma, bin_id, word_class, domain, word_form, mark, *rest = row
-                lemma_lower = lemma.lower()
-                word_lower = word_form.lower()
-                pos = POS_MAP.get(word_class, word_class[:2] if len(word_class) >= 2 else word_class)
-                case, gender, number = parse_mark(mark, word_class)
-                word_to_lemma_morph[word_lower].add((lemma_lower, pos, case, gender, number))
-                if lemma != lemma_lower:
-                    word_cap[word_lower].add(lemma_lower)
-                else:
-                    word_common[word_lower].add(lemma_lower)
-            elif len(row) >= 5:
-                # Fallback for rows without mark field
-                lemma, bin_id, word_class, domain, word_form, *rest = row
-                lemma_lower = lemma.lower()
-                word_lower = word_form.lower()
-                pos = POS_MAP.get(word_class, word_class[:2] if len(word_class) >= 2 else word_class)
-                word_to_lemma_morph[word_lower].add((lemma_lower, pos, '', '', ''))
-                if lemma != lemma_lower:
-                    word_cap[word_lower].add(lemma_lower)
-                else:
-                    word_common[word_lower].add(lemma_lower)
+            bin_id, word_class, word_form, mark = row[1], row[2], row[9], row[10]
+            lemma = canonical.get(bin_id, row[0])
+            lemma_lower = lemma.lower()
+            word_lower = word_form.lower()
+            pos = POS_MAP.get(word_class, word_class[:2] if len(word_class) >= 2 else word_class)
+            case, gender, number = parse_mark(mark, word_class)
+            word_to_lemma_morph[word_lower].add((lemma_lower, pos, case, gender, number))
+            if lemma != lemma_lower:
+                word_cap[word_lower].add(lemma_lower)
+            else:
+                word_common[word_lower].add(lemma_lower)
+                if mark.endswith('gr'):
+                    definite_forms.add(word_lower)
             if i > 0 and i % 1000000 == 0:
                 print(f"  Processed {i:,} rows...")
 
     print(f"  Total word forms: {len(word_to_lemma_morph):,}")
 
-    # Drop proper-noun-only lemma readings when the word form also has a
-    # common reading (e.g. proper noun "Skólinn" vs the definite form
-    # "skólinn" of skóli). Lemmas with a lowercase source too (e.g. "á" river
-    # vs proper noun "Á", "hestur" vs place name "Hestur") are kept.
-    # Same logic as build-data.py.
+    # A form can be both a common word and a name. Two cases:
+    # - The name is itself a definite common noun ("Skólinn", "Bankinn"): drop
+    #   it, or "skólinn" stops matching the other forms of skóli.
+    # - Any other name (Einar vs einar/einn, Árna vs árna): keep it, flagged so
+    #   the runtime can ignore it for lowercase tokens.
+    # Readings with a lowercase source too (á, hestur) are ordinary words.
+    name_readings = set()  # (word, lemma)
     for word in list(word_to_lemma_morph.keys()):
-        cap_only = word_cap.get(word, set()) - word_common.get(word, set())
-        if not cap_only or not word_common.get(word):
+        common = word_common.get(word)
+        cap_only = word_cap.get(word, set()) - (common or set())
+        if not common:
+            name_readings.update((word, lemma) for lemma in cap_only)
             continue
-        lemma_set = word_to_lemma_morph[word]
-        filtered = {t for t in lemma_set if t[0] not in cap_only}
-        if filtered:
-            word_to_lemma_morph[word] = filtered
+        dropped = {lemma for lemma in cap_only if lemma in definite_forms}
+        if dropped:
+            word_to_lemma_morph[word] = {
+                t for t in word_to_lemma_morph[word] if t[0] not in dropped
+            }
+        name_readings.update((word, lemma) for lemma in cap_only - dropped)
+    print(f"  Name readings flagged: {len(name_readings):,}")
+
+    # Flag readings indexing should skip. Pronouns are exempt: gold corpora and
+    # BÍN disagree on their lemmas (þá: hann or þeir).
+    counts, attested = load_attested()
+    rare_readings = set()  # (word, lemma)
+    for word, readings in word_to_lemma_morph.items():
+        lemmas = {t[0] for t in readings if (word, t[0]) not in name_readings}
+        if len(lemmas) < 2:
+            continue
+        pronouns = {t[0] for t in readings if t[1] == 'fn'}
+        rare = {
+            lemma for lemma in lemmas - pronouns
+            if lemma not in ordinary_lemmas
+            or (counts.get(word, 0) >= MIN_ATTESTED and (word, lemma) not in attested)
+        }
+        if rare != lemmas:
+            rare_readings.update((word, lemma) for lemma in rare)
+    print(f"  Rare readings flagged: {len(rare_readings):,}")
 
     # Optional word filtering for smaller core builds
     if args.top_words or args.min_freq:
@@ -473,7 +593,9 @@ def main():
                     (number_code << 9) |
                     (gender_code << 7) |
                     (case_code << 4) |
-                    pos_code
+                    pos_code |
+                    (NAME_FLAG if (word, lemma) in name_readings else 0) |
+                    (RARE_FLAG if (word, lemma) in rare_readings else 0)
                 )
                 all_entries.append(packed)
         else:
@@ -490,8 +612,12 @@ def main():
             for lemma, pos in sorted_entries:
                 lemma_idx = lemma_to_idx[lemma]
                 pos_code = POS_TO_CODE.get(pos, 10)  # 10 = unknown
-                # Version 1 packing: bits 0-3=pos, bits 4-23=lemmaIdx
+                # Compact packing: bits 0-3=pos, bits 4-23=lemmaIdx, bit 31=name
                 packed = (lemma_idx << 4) | pos_code
+                if (word, lemma) in name_readings:
+                    packed |= NAME_FLAG
+                if (word, lemma) in rare_readings:
+                    packed |= RARE_FLAG
                 all_entries.append(packed)
 
         entry_offsets.append(len(all_entries))
@@ -606,9 +732,9 @@ def main():
             entries = all_entries[start:end]
             lemmas = []
             for e in entries[:3]:
-                if version >= 2:
+                if version == VERSION_MORPH:
                     # Unpack: bits 10-29=lemmaIdx, bit 9=number, bits 7-8=gender, bits 4-6=case, bits 0-3=pos
-                    lemma_idx = e >> 10
+                    lemma_idx = (e >> 10) & 0xFFFFF
                     number_code = (e >> 9) & 0x1
                     gender_code = (e >> 7) & 0x3
                     case_code = (e >> 4) & 0x7
@@ -622,7 +748,7 @@ def main():
                     lemmas.append(f"{lemma}:{pos}" + (f"[{morph}]" if morph else ""))
                 else:
                     # Unpack v1: bits 4-23=lemmaIdx, bits 0-3=pos
-                    lemma_idx = e >> 4
+                    lemma_idx = (e >> 4) & 0xFFFFF
                     pos_code = e & 0xF
                     lemma = lemma_list[lemma_idx]
                     pos = CODE_TO_POS.get(pos_code, '??')

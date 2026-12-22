@@ -16,9 +16,7 @@ const { Client } = pg;
 const buf = readFileSync(
   new URL("../../data-dist/lemma-is.core.bin", import.meta.url)
 );
-const lemmatizer = BinaryLemmatizer.loadFromBuffer(
-  buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
-);
+const lemmatizer = BinaryLemmatizer.loadFromBuffer(buf);
 console.log(
   `Lemmatizer loaded: ${lemmatizer.wordFormCount.toLocaleString()} word forms\n`
 );

@@ -1,39 +1,38 @@
 {
-  "languageDataGeneration": "bin-sigrun-2026-07-10-9c10d70d",
-  "builtAt": "2026-08-10",
+  "languageDataGeneration": "bin-kristin-2026-12-14-2077d6b4",
+  "builtAt": "2026-12-22",
   "source": {
-    "name": "BÍN/DIM Sigrúnarsnið (SHsnid.csv)",
-    "url": "https://bin.arnastofnun.is/django/api/nidurhal/?file=SHsnid.csv.zip",
-    "fetchedAt": "2026-07-18",
-    "archiveTimestamp": "2026-07-10T23:15:46Z",
-    "sha256": "9c10d70d73c03168f05f152616b8cafa6e4275e7db8701338f5f3c48a45b7ab6",
-    "records": 7425931,
-    "maxBinId": 569933,
+    "name": "BÍN/DIM Kristínarsnið (KRISTINsnid.csv)",
+    "publisher": "The Árni Magnússon Institute for Icelandic Studies; editor Kristín Bjarnadóttir",
+    "url": "https://bin.arnastofnun.is/django/api/nidurhal/?file=KRISTINsnid.csv.zip",
+    "fetchedAt": "2026-12-22",
+    "sha256": "2077d6b45db5651be4e7c47749e6678d396332d16edffacce1fc364164fd2dc8",
+    "records": 7427162,
     "license": "CC BY-SA 4.0"
   },
   "builder": {
-    "commit": "e93eeb3",
+    "commit": "uncommitted, branch improve/recall-eval",
     "fullCommand": "python3 scripts/build-binary.py",
-    "coreCommand": "python3 scripts/build-binary.py --no-bigrams --no-morph --top-words 350000 --output data-dist/lemma-is.core.bin",
+    "coreCommand": "node --import=tsx scripts/build-core.mts",
     "sidecarCommand": "python3 scripts/build-data.py",
-    "notes": "build scripts now drop proper-noun-only lemma readings that collide with common word forms (Skólinn vs skóli)"
+    "notes": "formats 3 (compact) and 4 (morph) flag name-only and rare readings; runtimes before the release after 0.13.0 cannot read them"
   },
   "artifacts": {
     "data-dist/lemma-is.bin": {
-      "formatVersion": 2,
-      "bytes": 115150148,
-      "sha256": "260a3be731479ced8a5a31ec088087c72e808de72878d3ae01726ad680ea8fb2",
-      "forms": 3698020,
-      "lemmas": 346345,
-      "analyses": 5803266,
+      "formatVersion": 4,
+      "bytes": 115170060,
+      "sha256": "bbdbc4bac0ed7299d1b233a2e434eb5276396a22ffeb8ec9a8976c1af4544de7",
+      "forms": 3698994,
+      "lemmas": 342772,
+      "analyses": 5808375,
       "bigrams": 414007
     },
     "data-dist/lemma-is.core.bin": {
-      "formatVersion": 1,
-      "bytes": 10028436,
-      "sha256": "d824e3156aad6f1dd0d518c1f66510e617198d3bb78dd2f967e838312d759934",
+      "formatVersion": 3,
+      "bytes": 9066664,
+      "sha256": "b49c5f89098e9640ba5bc8e2ddac4285b82c28610901119f1c747ba9e77cfe33",
       "forms": 350000,
-      "lemmas": 98458
+      "lemmas": 60371
     },
     "data-dist/lemmas.txt.gz": {
       "bytes": 1424240,
@@ -45,5 +44,21 @@
       "sha256": "c34c7505351bd868fe9a77aa685e065bce0db80982f791968183ffc40dbc984c",
       "entries": 3372211
     }
+  },
+  "attestation": {
+    "name": "UD_Icelandic-GC, training split (GreynirCorpus, Miðeind)",
+    "use": "readings never seen in 20+ occurrences of a form are flagged rare",
+    "license": "CC BY-SA 4.0"
+  },
+  "sidecarSource": {
+    "note": "lookup.tsv.gz and lemmas.txt.gz are unchanged from 0.13.0",
+    "name": "BÍN/DIM Sigrúnarsnið (SHsnid.csv)",
+    "url": "https://bin.arnastofnun.is/django/api/nidurhal/?file=SHsnid.csv.zip",
+    "fetchedAt": "2026-07-18",
+    "archiveTimestamp": "2026-07-10T23:15:46Z",
+    "sha256": "9c10d70d73c03168f05f152616b8cafa6e4275e7db8701338f5f3c48a45b7ab6",
+    "records": 7425931,
+    "maxBinId": 569933,
+    "license": "CC BY-SA 4.0"
   }
 }

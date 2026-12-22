@@ -26,6 +26,13 @@ verdict, decision — plus the directions we tried and rejected, so we never swi
   scores P@5 with the strict rubric in ~/Code/althingi/docs/EVAL-phase0.md, unaware which side is the baseline.
 - Objective downstream signal: althingi `scripts/eval.ts` auto MRR (100 random matter titles → speeches on that matter).
 
+- Retrieval on gold corpora: `pnpm benchmark:retrieval --candidate <bin> [--split dev|test]`. A sentence is a document,
+  every gold lemma of a content word is a query. macroR/macroP are per-query means; junk/word counts whole-word terms
+  that are no gold lemma of the sentence. Dev: UD_Icelandic-GC train and even-numbered IFD documents. Test: GC dev+test,
+  PUD, Modern, odd IFD documents. **Tune on dev; run test once, to confirm.**
+  GC, PUD and Modern go in `data/ud/{GC,PUD,Modern}`, IFD in `data/ifd/ifd.jsonl` (all gitignored). GC lemmas are gold; Modern is
+  only partly corrected by hand; IFD is 1980s text and its licence is unclear, so nothing is derived from it.
+
 ## Log
 
 ### E0 — althingi-side indexing rounds v1–v5 (2026-11-10, lemma-is 0.12.0, no lemma-is change)
@@ -90,6 +97,68 @@ myndmiðlun`) floods the same way the bare head did; rank whole-conjunct matches
 modifier when it is a frequent simplex. Verify: `hljóð- og myndmiðlun` brings the myndmiðlun speech to #1 and
 `umhverfis- og samgöngunefnd` stays ≥ 0.6.
 
+### E3–E7 — recall and junk, measured on gold corpora (2026-12-22)
+
+Why a new harness: the judged althingi queries are saturated (E1), and lemma accuracy punishes harmless annotation
+differences. Junk is a goal of its own here: it costs index size and precision even where P@5 does not move.
+
+**E3 — unlisted compounds.** Hypothesis: most misses are compounds BÍN lacks. Change (rule): lemma = head as written +
+lemma of the longest known tail; nominal tails only when there are any; a linking -s- belongs to the head; inflectional
+endings are no tails. Also: acronyms were dropped by token kind, `nr.` kept its period. Verdict: keep.
+
+**E4 — which forms core holds.** 114,001 of 350,000 forms had zero corpus frequency, 113,979 of them starting with "a": sort order
+filled the quota. 58 % of the rest are derivable at runtime. Change: frequent forms, then the unseen inflections of
+common lemmas; skip what the runtime resolves, verified with the real runtime. First version also skipped `flokkur` and
+`verkefni`, which broke them as compound parts. Common headwords and words under 8 letters are now always listed.
+
+**E5 — readings nobody uses.** The 200 most common wrong (form, lemma) pairs make up 56 % of all junk (á→ær, hún→húnn, frá→frár).
+Trained on GC, tested on IFD dev: BÍN's register labels alone cut junk 6 %; dropping readings unseen in ≥ N attestations:
+
+| N | junk/word | gold readings lost of 254,346 |
+|---|---|---|
+| labels only | 0.544 (from 0.577) | 17 |
+| **20** | **0.420** | **84** |
+| 10 | 0.401 | 204 |
+| 5 | 0.376 | 345 |
+
+Change (data): flag, do not delete; only indexing skips them. N = 20. The evidence is one news/government corpus; a second one
+should confirm the list. Same rebuild: Kristín format, spelling variants merged, names flagged.
+
+**E6 — junk parts.** Audit of the 230 most common splits in GC. Rules in the changelog. This reverses one E1 expectation:
+`meðalhóf` no longer yields `hóf`. There is no gold for parts, so this rests on reading the lists; parts/word 0.29 → 0.19.
+
+**E7 — stopword homographs.** `sumarið` has the lemma `sumar`, which is also a pronoun on the stopword list, so the noun
+vanished in every form. Around 45 lemmas had this. Change (rule): keep a noun or verb reading of a form that is no stopword itself.
+Still open: the bare query `sumar` or `vor` is a stopword and matches nothing.
+
+Test splits, confirmation run:
+
+| macroR / macroP / junk per word | GC | PUD | Modern | IFD |
+|---|---|---|---|---|
+| core 0.13.0 (10.0 MB) | 93.2 / 79.5 / 0.54 | 88.9 / 78.0 / 0.56 | 95.0 / 85.7 / 0.54 | 85.1 / 75.2 / 0.55 |
+| 200k forms (5.3 MB) | 98.6 / 84.8 / 0.41 | 95.4 / 84.9 / 0.41 | 98.6 / 89.1 / 0.39 | 96.2 / 86.1 / 0.39 |
+| **core, 350k (9.1 MB)** | 98.9 / 85.2 / 0.41 | 96.0 / 85.4 / 0.41 | 98.8 / 89.3 / 0.39 | 97.8 / 87.4 / 0.39 |
+| all forms (33 MB) | 99.1 / 85.3 / 0.41 | 96.2 / 85.6 / 0.40 | 98.9 / 89.5 / 0.39 | 99.4 / 89.0 / 0.38 |
+| full 0.13.0 (115 MB) | 97.8 / 84.0 / 0.54 | 93.5 / 82.6 / 0.55 | 97.9 / 88.5 / 0.54 | 98.6 / 88.1 / 0.52 |
+| **full (115 MB)** | 99.1 / 85.5 / 0.41 | 96.2 / 85.8 / 0.40 | 98.9 / 89.6 / 0.39 | 99.4 / 89.0 / 0.38 |
+
+Terms per word 1.75–1.87 → 1.54–1.62. The test splits were run twice: once to confirm, and again after the space-in-lemma fix
+below, which moved no number by more than 0.02 points.
+
+Best guess (gold lemmas found on every 8th IFD sentence): full 84.1 → 86.7 %, core 78.7 → 85.6 %.
+Speed, news text, same machine, warm: core 281k → 535k words/s without splitter, 110k → 182k with; full 220k → 457k and 96k → 173k.
+Verdict: keep.
+
+Downstream (althingi, 11,974 speeches, 0.13.0 vs 0.14.0, each side with its own index): whole-word terms 3.44M → 3.13M, part terms 793k → 609k.
+MRR over 129 matter titles 0.790 → 0.808 as typed, 0.816 → 0.821 with the three rarest lemmas; `eval.ts` on 100 titles 0.837 → 0.829.
+Blind judge (fable): 50 queries, 11 with a changed top 5. Mean P@5 on those 0.736 → 0.773; 2 wins, 3 losses, 6 ties. The losses are
+single-position swaps of the same hits. The wins are the two season queries (`kosningar vorið` 0.2 → 0.6, `strandveiðar sumarið` 1.0 on
+3 hits instead of 5), which need the consumer to use `isContentHomograph` if it filters stopwords itself; althingi did, and hid E7.
+Decision: **released as 0.14.0**.
+
+A bug worth remembering: merging variants gave 1,302 single words a lemma with a space (`einskonar` → `eins konar`), which breaks
+`to_tsquery`. No metric showed it. There is a test now.
+
 ## Directions not to repeat
 
 - Splitting **known** dictionary compounds on the query side (E0): precision loss outweighs recall gain.
@@ -98,6 +167,9 @@ modifier when it is a frequent simplex. Verify: `hljóð- og myndmiðlun` brings
 - Lowering the recursion floor so 8-letter constituents split (E1 #4): `lögregla` → lög+regla reintroduces `-lög` noise.
 - Emitting the bare shared head of a hyphen coordination in any form (E1 → E2).
 - Dropping modifier- or head-part indexing altogether (E1 judge): parts carry real recall (loftslag, hæli, strönd, kennari).
-- Pruning alternative readings to fix homograph noise (E1 judge): equal in both variants, not where quality is lost.
+- Pruning alternative readings to raise P@5 (E1 judge): equal in both variants, not where quality is lost. E5 prunes for index size
+  and precision, and only readings with evidence against them.
 - Fixing idiom / proper-name noise through decomposition (E1 judge): wrong layer.
 - More golden-topic queries to decide lemma changes (E1 judge): saturated; use simplex-vs-compound and coordination probes.
+- Filling core by sort order or listing every frequent form (E4): wasted a third of it.
+- Keeping short names whole by length (E6): blocks Sniðfoss and Myndmiðlun. Match given-name endings instead.

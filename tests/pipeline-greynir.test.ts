@@ -288,8 +288,9 @@ describe("Full Pipeline - Greynir Sentences", () => {
         removeStopwords: true,
       });
 
-      // Full compound in both
-      expect(withCompounds.has("húsnæðislánareglur")).toBe(true);
+      // Not in BÍN: lemmatized through its last part (reglur → regla)
+      expect(withCompounds.has("húsnæðislánaregla")).toBe(true);
+      expect(withoutCompounds.has("húsnæðislánaregla")).toBe(true);
 
       // Parts extracted via compound splitting
       // A search for "húsnæði" or "lánaregla" finds documents about housing loan rules

@@ -47,9 +47,7 @@ function load<T>(path: string): T {
 
 function loadLemmatizer(name: string): BinaryLemmatizer {
   const buffer = readFileSync(join(ROOT, "data-dist", name));
-  return BinaryLemmatizer.loadFromBuffer(
-    buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength)
-  );
+  return BinaryLemmatizer.loadFromBuffer(buffer);
 }
 
 const core = loadLemmatizer("lemma-is.core.bin");

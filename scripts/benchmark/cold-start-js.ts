@@ -28,9 +28,7 @@ const dataPath =
   process.env.LEMMA_IS_DATA ??
   join(projectRoot, "data-dist", "lemma-is.bin");
 const buffer = readFileSync(dataPath);
-const lemmatizer = BinaryLemmatizer.loadFromBuffer(
-  buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength)
-);
+const lemmatizer = BinaryLemmatizer.loadFromBuffer(buffer);
 const dataLoadTimeMs = performance.now() - dataLoadStart;
 
 // Phase 3: Measure first call latency
